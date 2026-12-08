@@ -1166,7 +1166,6 @@ bool WorkerScriptLoader::EvaluateScript(JSContext* aCx,
   mWorkerRef->Private()->AssertIsOnWorkerThread();
   MOZ_ASSERT(!IsDynamicImport(aRequest));
 
-<<<<<<< ours
   // Make sure TryShutdown() bails while evaluation is in progress.
   // ProcessPendingRequests() calls TryShutdown() once we return.
   ++mEvaluatingScriptCount;
@@ -1174,15 +1173,6 @@ bool WorkerScriptLoader::EvaluateScript(JSContext* aCx,
     MOZ_ASSERT(mEvaluatingScriptCount > 0);
     --mEvaluatingScriptCount;
   });
-=======
-  // ----- Playwright begin -----
-  ++mEvaluatingScriptCount;
-  auto decrementEvaluatingCount = MakeScopeExit([&] {
-    MOZ_ASSERT(mEvaluatingScriptCount > 0);
-    --mEvaluatingScriptCount;
-  });
-  // ----- Playwright end -------
->>>>>>> theirs
 
   WorkerLoadContext* loadContext = aRequest->GetWorkerLoadContext();
 
