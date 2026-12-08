@@ -157,9 +157,15 @@ class WorkerScriptLoader : public JS::loader::ScriptLoaderInterface,
   bool mExecutionAborted = false;
   bool mMutedErrorFlag = false;
 
+<<<<<<< ours
   // Number of scripts currently being evaluated by EvaluateScript().
   // This member should be accessed on worker thread.
   uint32_t mEvaluatingScriptCount = 0;
+=======
+  // ----- Playwright begin -----
+  uint32_t mEvaluatingScriptCount = 0;
+  // ----- Playwright end -------
+>>>>>>> theirs
 
   // Count of loading module requests. mLoadingRequests doesn't keep track of
   // child module requests.
@@ -232,6 +238,10 @@ class WorkerScriptLoader : public JS::loader::ScriptLoaderInterface,
   bool ProcessPendingRequests(JSContext* aCx);
 
   bool AllScriptsExecuted() {
+<<<<<<< ours
+=======
+    // https://github.com/microsoft/playwright/issues/42565
+>>>>>>> theirs
     return mEvaluatingScriptCount == 0 && mLoadingRequests.isEmpty() &&
            mLoadedRequests.isEmpty();
   }
