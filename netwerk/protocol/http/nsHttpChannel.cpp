@@ -7661,6 +7661,23 @@ nsresult nsHttpChannel::CancelInternal(nsresult status) {
     CloseCacheEntry(false);
     (void)AsyncAbort(status);
   }
+
+  // Playwright: a canceled channel does not notify its listener while it is
+  // suspended, and nothing tells the one who suspended it to resume. Juggler
+  // suspends a request to intercept it, so let it know. Not from here: Cancel()
+  // is called from places that are not ready to run script.
+  if (mSuspendCount) {
+    NS_DispatchToMainThread(NS_NewRunnableFunction(
+        "nsHttpChannel::NotifyCanceledWhileSuspended",
+        [self = RefPtr{this}]() {
+          if (nsCOMPtr<nsIObserverService> obsService =
+                  services::GetObserverService()) {
+            obsService->NotifyObservers(
+                static_cast<nsIHttpChannel*>(self.get()),
+                "juggler-http-channel-canceled-while-suspended", nullptr);
+          }
+        }));
+  }
   return NS_OK;
 }
 

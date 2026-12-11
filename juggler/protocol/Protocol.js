@@ -281,6 +281,8 @@ const Browser = {
       params: {
         browserContextId: t.Optional(t.String),
         enabled: t.Boolean,
+        // Intercept the way it was done before requests were suspended in "http-on-before-connect".
+        legacy: t.Optional(t.Boolean),
       },
     },
     'setCacheDisabled': {
@@ -507,6 +509,8 @@ const Network = {
       params: {
         enabled: t.Boolean,
         bypassServiceWorker: t.Optional(t.Boolean),
+        // Intercept the way it was done before requests were suspended in "http-on-before-connect".
+        legacy: t.Optional(t.Boolean),
       },
     },
     'setExtraHTTPHeaders': {

@@ -26,6 +26,9 @@ const StorageStream = CC('@mozilla.org/storagestream;1', 'nsIStorageStream', 'in
 // Cap response storage with 100Mb per tracked tab.
 const MAX_RESPONSE_STORAGE_SIZE = 100 * 1024 * 1024;
 
+// Carries the request id over a transparent redirect, see NetworkRequestInterceptor.resume().
+const TRANSPARENT_REDIRECT_PROPERTY = 'juggler.transparentRedirectRequestId';
+
 const pageNetworkSymbol = Symbol('PageNetwork');
 
 export class PageNetwork {
@@ -46,8 +49,9 @@ export class PageNetwork {
     this._extraHTTPHeaders = null;
     this._responseStorage = new ResponseStorage(MAX_RESPONSE_STORAGE_SIZE, MAX_RESPONSE_STORAGE_SIZE / 10);
     this._requestInterceptionEnabled = false;
+    this._legacyRequestInterception = false;
     this._bypassServiceWorker = false;
-    // This is requestId => NetworkRequest map, only contains requests that are
+    // This is requestId => interceptor map, only contains requests that are
     // awaiting interception action (abort, resume, fulfill) over the protocol.
     this._interceptedRequests = new Map();
   }
@@ -63,13 +67,15 @@ export class PageNetwork {
     ];
   }
 
-  enableRequestInterception(bypassServiceWorker) {
+  enableRequestInterception(bypassServiceWorker, legacy) {
     this._requestInterceptionEnabled = true;
+    this._legacyRequestInterception = !!legacy;
     this._bypassServiceWorker = !!bypassServiceWorker;
   }
 
   disableRequestInterception() {
     this._requestInterceptionEnabled = false;
+    this._legacyRequestInterception = false;
     this._bypassServiceWorker = false;
     for (const intercepted of this._interceptedRequests.values())
       intercepted.resume();
@@ -77,15 +83,15 @@ export class PageNetwork {
   }
 
   resumeInterceptedRequest(requestId, url, method, headers, postData) {
-    this._takeIntercepted(requestId).resume(url, method, headers, postData);
+    this._answerIntercepted(requestId, intercepted => intercepted.resume(url, method, headers, postData));
   }
 
   fulfillInterceptedRequest(requestId, status, statusText, headers, base64body) {
-    this._takeIntercepted(requestId).fulfill(status, statusText, headers, base64body);
+    this._answerIntercepted(requestId, intercepted => intercepted.fulfill(status, statusText, headers, base64body));
   }
 
   abortInterceptedRequest(requestId, errorCode) {
-    this._takeIntercepted(requestId).abort(errorCode);
+    this._answerIntercepted(requestId, intercepted => intercepted.abort(errorCode));
   }
 
   getResponseBody(requestId) {
@@ -94,12 +100,19 @@ export class PageNetwork {
     return this._responseStorage.getBase64EncodedResponse(requestId);
   }
 
-  _takeIntercepted(requestId) {
+  _answerIntercepted(requestId, action) {
     const intercepted = this._interceptedRequests.get(requestId);
     if (!intercepted)
       throw new Error(`Cannot find request "${requestId}"`);
     this._interceptedRequests.delete(requestId);
-    return intercepted;
+    try {
+      action(intercepted);
+    } catch (e) {
+      // When the action throws, say for a malformed url, the request is still intercepted
+      // and has to stay answerable.
+      this._interceptedRequests.set(requestId, intercepted);
+      throw e;
+    }
   }
 }
 
@@ -153,8 +166,6 @@ class NetworkRequest {
       const target = this._networkObserver._targetRegistry.targetForBrowserId(browsingContext.browserId);
       this._pageNetwork = PageNetwork.forPageTarget(target);
     }
-    this._shouldYieldInterceptionToServiceWorker = false;
-    this._expectingResumedRequest = undefined;  // { method, headers, postData }
     this._overriddenHeadersForRedirect = redirectedFrom?._overriddenHeadersForRedirect;
     this._sentOnRequest = false;
     this._sentOnResponse = false;
@@ -182,9 +193,12 @@ class NetworkRequest {
       Ci.nsIAuthPrompt2,
       Ci.nsIAuthPromptProvider,
       Ci.nsIInterfaceRequestor,
-      Ci.nsINetworkInterceptController,
       Ci.nsIStreamListener,
     ]);
+
+    // There are two ways to intercept a request. The one to use is chosen here,
+    // once per request, from what setRequestInterception asked for.
+    this._interceptor = this._usesLegacyInterception() ? new LegacyNetworkRequestInterceptor(this) : new NetworkRequestInterceptor(this);
 
     if (this.redirectedFromId) {
       // Redirects are not interceptable.
@@ -194,39 +208,11 @@ class NetworkRequest {
     }
   }
 
-  // Public interception API.
-  resume(url, method, headers, postData) {
-    this._expectingResumedRequest = { method, headers, postData };
-    const newUri = url ? Services.io.newURI(url) : null;
-    this._interceptedChannel.resetInterceptionWithURI(newUri);
-    this._interceptedChannel = undefined;
-  }
-
-  // Public interception API.
-  abort(errorCode) {
-    const error = errorMap[errorCode] || Cr.NS_ERROR_FAILURE;
-    this._interceptedChannel.cancelInterception(error);
-    this._interceptedChannel = undefined;
-  }
-
-  // Public interception API.
-  fulfill(status, statusText, headers, base64body) {
-    this._fulfilled = true;
-    this._interceptedChannel.synthesizeStatus(status, statusText);
-    for (const header of headers) {
-      this._interceptedChannel.synthesizeHeader(header.name, header.value);
-      if (header.name.toLowerCase() === 'set-cookie') {
-        Services.cookies.QueryInterface(Ci.nsICookieService);
-        for (const cookieString of header.value.split('\n'))
-          Services.cookies.setCookieStringFromHttp(this.httpChannel.URI, cookieString, this.httpChannel);
-      }
-    }
-    const synthesized = Cc["@mozilla.org/io/string-input-stream;1"].createInstance(Ci.nsIStringInputStream);
-    if (base64body)
-      synthesized.setByteStringData(atob(base64body));
-    this._interceptedChannel.startSynthesizedResponse(synthesized, null, null, '', false);
-    this._interceptedChannel.finishSynthesizedResponse();
-    this._interceptedChannel = undefined;
+  // Instrumentation called by NetworkObserver, from "http-on-before-connect":
+  // the request is final, and neither the cache nor the network were asked yet.
+  // A service worker has already had its turn by now.
+  _onBeforeConnect() {
+    this._interceptor.onBeforeConnect();
   }
 
   // Instrumentation called by NetworkObserver.
@@ -245,30 +231,18 @@ class NetworkRequest {
 
   // Instrumentation called by NetworkObserver.
   _onInternalRedirectReady() {
-    // Resumed request is first internally redirected to a new request,
-    // and then the new request is ready to be updated.
-    if (!this._expectingResumedRequest)
-      return;
-    const { method, headers, postData } = this._expectingResumedRequest;
-    this._overriddenHeadersForRedirect = headers;
-    this._expectingResumedRequest = undefined;
-
-    if (headers)
-      overrideRequestHeaders(this.httpChannel, headers);
-    else if (this._pageNetwork)
-      appendExtraHTTPHeaders(this.httpChannel, this._pageNetwork.combinedExtraHTTPHeaders());
-    if (method)
-      this.httpChannel.requestMethod = method;
-    if (postData !== undefined)
-      setPostData(this.httpChannel, postData, headers);
+    this._interceptor.onInternalRedirectReady();
   }
 
   // nsIInterfaceRequestor
   getInterface(iid) {
-    if (iid.equals(Ci.nsIAuthPrompt2) || iid.equals(Ci.nsIAuthPromptProvider) || iid.equals(Ci.nsINetworkInterceptController))
+    if (iid.equals(Ci.nsIAuthPrompt2) || iid.equals(Ci.nsIAuthPromptProvider))
       return this;
     if (iid.equals(Ci.nsIAuthPrompt))  // Block nsIAuthPrompt - we want nsIAuthPrompt2 to be used instead.
       throw Cr.NS_ERROR_NO_INTERFACE;
+    // The legacy interceptor takes the place of the service worker's controller.
+    if (iid.equals(Ci.nsINetworkInterceptController) && this._interceptor.interceptController())
+      return this._interceptor.interceptController();
     if (this._previousCallbacks)
       return this._previousCallbacks.getInterface(iid);
     throw Cr.NS_ERROR_NO_INTERFACE;
@@ -325,65 +299,6 @@ class NetworkRequest {
     // will treat it as our own redirect.
     this._networkObserver._expectRedirect(this.httpChannel.channelId + '', this);
     return true;
-  }
-
-  // nsINetworkInterceptController
-  shouldPrepareForIntercept(aURI, channel) {
-    const interceptController = this._shouldBypassServiceWorker() ? undefined : this._fallThroughInterceptController();
-    if (interceptController && interceptController.shouldPrepareForIntercept(aURI, channel)) {
-      // We assume that interceptController is a service worker if there is one,
-      // and yield interception to it.
-      this._shouldYieldInterceptionToServiceWorker = true;
-      return true;
-    }
-
-    if (channel !== this.httpChannel) {
-      // Not our channel? Just in case this happens, don't do anything.
-      return false;
-    }
-
-    const shouldIntercept = this._shouldIntercept();
-    if (!shouldIntercept) {
-      // We are not intercepting - ready to issue onRequest.
-      this._sendOnRequest(false);
-      return false;
-    }
-
-    return true;
-  }
-
-  // nsINetworkInterceptController
-  channelIntercepted(intercepted) {
-    // Yield to a service worker if determined so in shouldPrepareForIntercept().
-    const serviceWorker = this._shouldYieldInterceptionToServiceWorker ? this._fallThroughInterceptController() : undefined;
-    // Clear the flag to avoid an infinite loop. After service worker, we should intercept ourselves.
-    this._shouldYieldInterceptionToServiceWorker = false;
-
-    if (serviceWorker) {
-      const interceptedChannel = intercepted.QueryInterface(Ci.nsIInterceptedChannel);
-      // If service worker will not actually intercept the request, we want to be called again.
-      interceptedChannel.interceptAfterServiceWorkerResets();
-      serviceWorker.channelIntercepted(intercepted);
-      return;
-    }
-
-    this._interceptedChannel = intercepted.QueryInterface(Ci.nsIInterceptedChannel);
-
-    const pageNetwork = this._pageNetwork;
-    if (!pageNetwork) {
-      // Just in case we disabled instrumentation while intercepting, resume and forget.
-      this.resume();
-      return;
-    }
-
-    // Ok, so now we have intercepted the request, let's issue onRequest.
-    // If interception has been disabled while we were intercepting, resume and forget.
-    const interceptionEnabled = this._shouldIntercept();
-    this._sendOnRequest(!!interceptionEnabled);
-    if (interceptionEnabled)
-      pageNetwork._interceptedRequests.set(this.requestId, this);
-    else
-      this.resume();
   }
 
   // nsIStreamListener
@@ -482,7 +397,6 @@ class NetworkRequest {
     this.httpChannel = undefined;
     this._originalListener = undefined;
     this._pageNetwork = undefined;
-    this._interceptedChannel = undefined;
   }
 
   _shouldIntercept() {
@@ -501,23 +415,26 @@ class NetworkRequest {
     return false;
   }
 
-  _shouldBypassServiceWorker() {
-    return !!this._pageNetwork?._bypassServiceWorker && this._shouldIntercept();
+  _usesLegacyInterception() {
+    const pageNetwork = this._pageNetwork;
+    if (!pageNetwork)
+      return false;
+    // The page's own setting wins over the one of its browser context.
+    if (pageNetwork._requestInterceptionEnabled)
+      return pageNetwork._legacyRequestInterception;
+    const browserContext = pageNetwork._target.browserContext();
+    return !!browserContext.requestInterceptionEnabled && !!browserContext.legacyRequestInterception;
   }
 
-  _fallThroughInterceptController() {
-    try {
-      return this._previousCallbacks?.getInterface(Ci.nsINetworkInterceptController);
-    } catch (e) {
-      return undefined;
-    }
+  _shouldBypassServiceWorker() {
+    return !!this._pageNetwork?._bypassServiceWorker && this._shouldIntercept();
   }
 
   _sendOnRequest(isIntercepted) {
     if (this._sentOnRequest) {
       // We can come here twice because:
-      // - Redirects call _sendOnRequest in the constructor and from inside interception.
-      // - All other requests might call _sendOnRequest from onStartRequest and from inside interception.
+      // - Redirects call _sendOnRequest in the constructor and from "http-on-before-connect".
+      // - All other requests might call _sendOnRequest from onStartRequest and from "http-on-before-connect".
       // - All requests call _sendOnRequest from _sendOnResponse to avoid responses without requests.
       return;
     }
@@ -616,7 +533,10 @@ class NetworkRequest {
         requestId: this.requestId,
         errorCode: helper.getNetworkErrorStatusText(error),
       }, this._frameId);
+      // The page has canceled the request before any interception action.
+      pageNetwork._interceptedRequests.delete(this.requestId);
     }
+    this._networkObserver._transparentRedirects.delete(this.requestId);
     this._networkObserver._channelToRequest.delete(this.httpChannel);
   }
 
@@ -651,6 +571,333 @@ class NetworkRequest {
   }
 }
 
+// Intercepts a request by suspending its channel in "http-on-before-connect", and
+// answers with the channel's own API: the same one that WebDriver BiDi and DevTools use.
+class NetworkRequestInterceptor {
+  constructor(request) {
+    this._request = request;
+    // Whether the channel is suspended, awaiting an interception action.
+    this._suspended = false;
+    // Each request is offered for interception once, also when it changes channels on the way.
+    this._decided = false;
+    this._expectingResumedRequest = undefined;  // { method, headers, postData, carriedHeaders }
+
+    const httpChannel = request.httpChannel;
+    // Requests that Firefox keeps away from service workers are its own: CORS preflights,
+    // WebSocket handshakes, background cache revalidation. We do not intercept these.
+    this._interceptable = !(httpChannel.loadFlags & Ci.nsIChannel.LOAD_BYPASS_SERVICE_WORKER);
+    // We are in "http-on-modify-request", the service worker is consulted right after it.
+    if (this._interceptable && request._shouldBypassServiceWorker())
+      httpChannel.loadFlags |= Ci.nsIChannel.LOAD_BYPASS_SERVICE_WORKER;
+  }
+
+  // Public interception API.
+  resume(url, method, headers, postData) {
+    if (!this._suspended)
+      return;
+    const httpChannel = this._request.httpChannel;
+    if (url) {
+      // The request moves to a new channel. Overrides are applied to it when it shows up
+      // in "http-on-modify-request", see onInternalRedirectReady(). The new channel
+      // starts with default headers, so carry the current ones over.
+      const uri = Services.io.newURI(url);
+      this._expectingResumedRequest = { method, headers, postData, carriedHeaders: requestHeaders(httpChannel) };
+      if (httpChannel.isDocument) {
+        // A navigation is redirected for real: the document gets the new url, and the
+        // service worker client of the document is carried over. NetworkObserver sees
+        // this redirect and keeps the request, see isRedirectingToNewUrl().
+        httpChannel.redirectTo(uri);
+      } else {
+        // For a subresource the page must not see a redirect. A transparent redirect
+        // is hidden from the page and from redirect observers, including ourselves.
+        this._request._networkObserver._expectTransparentRedirect(this._request);
+        // A service worker has seen this request already.
+        httpChannel.loadFlags |= Ci.nsIChannel.LOAD_BYPASS_SERVICE_WORKER;
+        httpChannel.QueryInterface(Ci.nsIHttpChannelInternal).transparentRedirectTo(uri);
+      }
+    } else {
+      this._applyOverrides(method, headers, postData);
+      refreshCookieHeader(httpChannel);
+    }
+    this._resumeChannel();
+  }
+
+  // Public interception API.
+  abort(errorCode) {
+    if (!this._suspended)
+      return;
+    this._request.httpChannel.cancel(errorMap[errorCode] || Cr.NS_ERROR_FAILURE);
+    // A canceled channel reports the failure to its listener only after it is resumed.
+    this._resumeChannel();
+  }
+
+  // Public interception API.
+  fulfill(status, statusText, headers, base64body) {
+    if (!this._suspended)
+      return;
+    const httpChannel = this._request.httpChannel;
+    this._request._fulfilled = true;
+    const response = Cc['@mozilla.org/network/replaced-http-response;1'].createInstance(Ci.nsIReplacedHttpResponse);
+    response.init();
+    response.responseStatus = status;
+    response.responseStatusText = statusText;
+    for (const header of headers) {
+      // Multiple cookies come as a single header with values separated by a new line.
+      const values = header.name.toLowerCase() === 'set-cookie' ? header.value.split('\n') : [header.value];
+      for (const value of values)
+        response.setResponseHeader(header.name, value, true /* merge */);
+    }
+    response.responseBody = base64body ? atob(base64body) : '';
+    httpChannel.QueryInterface(Ci.nsIHttpChannelInternal).setResponseOverride(response);
+    // The body is given as is, whatever the Content-Encoding header says.
+    if (httpChannel instanceof Ci.nsIEncodedChannel)
+      httpChannel.applyConversion = false;
+    this._resumeChannel();
+  }
+
+  // Called by NetworkRequest: the controller to put in place of the service worker's one.
+  interceptController() {
+    return undefined;
+  }
+
+  // Called by NetworkObserver: whether a redirect of this request is the one that
+  // resume() has started to move a navigation to a new url. It is not reported.
+  isRedirectingToNewUrl() {
+    return !!this._expectingResumedRequest;
+  }
+
+  // Called by NetworkRequest, see _onBeforeConnect() there.
+  onBeforeConnect() {
+    // Firefox's own requests are reported later, once they have all their headers:
+    // the WebSocket handshake gets "Upgrade" after this point.
+    if (!this._interceptable)
+      return;
+    // We are told when a suspended channel is canceled, see onCanceledWhileSuspended(),
+    // but not about a channel that was canceled before. Leave such a channel alone.
+    if (this._decided || !this._shouldIntercept() || this._request.httpChannel.canceled) {
+      this._request._sendOnRequest(false);
+      return;
+    }
+    this._decided = true;
+    this._request.httpChannel.suspend();
+    this._suspended = true;
+    this._request._pageNetwork._interceptedRequests.set(this._request.requestId, this);
+    this._request._sendOnRequest(true);
+  }
+
+  // Called by NetworkRequest.
+  onInternalRedirectReady() {
+    // A request resumed with a new url is first redirected to a new channel,
+    // and then the new channel is ready to be updated.
+    if (!this._expectingResumedRequest)
+      return;
+    const { method, headers, postData, carriedHeaders } = this._expectingResumedRequest;
+    this._expectingResumedRequest = undefined;
+    if (!headers)
+      overrideRequestHeaders(this._request.httpChannel, carriedHeaders);
+    this._applyOverrides(method, headers, postData);
+  }
+
+  // Called by NetworkObserver. The page has given up on the request, say with
+  // AbortController or by navigating away, while it waits for an interception action.
+  onCanceledWhileSuspended() {
+    // A canceled channel reports the failure to its listener only after it is resumed.
+    if (this._suspended)
+      this._resumeChannel();
+  }
+
+  _shouldIntercept() {
+    return this._request._shouldIntercept() && !this._request._usesLegacyInterception();
+  }
+
+  _resumeChannel() {
+    this._suspended = false;
+    this._request.httpChannel.resume();
+  }
+
+  _applyOverrides(method, headers, postData) {
+    const httpChannel = this._request.httpChannel;
+    this._request._overriddenHeadersForRedirect = headers;
+    if (headers)
+      overrideRequestHeaders(httpChannel, headers);
+    if (!method && postData === undefined)
+      return;
+    // Method and body are locked once request observers were called. Unlock them
+    // for a moment, like WebDriver BiDi does.
+    const observersCalled = httpChannel.requestObserversCalled;
+    httpChannel.requestObserversCalled = false;
+    try {
+      if (method)
+        httpChannel.requestMethod = method;
+      if (postData !== undefined)
+        setPostData(httpChannel, postData, headers);
+    } finally {
+      httpChannel.requestObserversCalled = observersCalled;
+    }
+  }
+}
+
+// Intercepts a request the way it was done before NetworkRequestInterceptor, for the
+// "legacy" option of setRequestInterception. Takes the place of the controller that
+// Firefox asks whether a service worker wants the request, and answers through the
+// nsIInterceptedChannel that a service worker would get. Each answer moves the request
+// to a new channel. Depends on what Playwright adds to nsIInterceptedChannel.
+class LegacyNetworkRequestInterceptor {
+  constructor(request) {
+    this._request = request;
+    this._interceptedChannel = undefined;
+    this._shouldYieldInterceptionToServiceWorker = false;
+    this._expectingResumedRequest = undefined;  // { method, headers, postData }
+    this.QueryInterface = ChromeUtils.generateQI([Ci.nsINetworkInterceptController]);
+  }
+
+  // Public interception API.
+  resume(url, method, headers, postData) {
+    this._expectingResumedRequest = { method, headers, postData };
+    const newUri = url ? Services.io.newURI(url) : null;
+    this._interceptedChannel.resetInterceptionWithURI(newUri);
+    this._interceptedChannel = undefined;
+  }
+
+  // Public interception API.
+  abort(errorCode) {
+    const error = errorMap[errorCode] || Cr.NS_ERROR_FAILURE;
+    this._interceptedChannel.cancelInterception(error);
+    this._interceptedChannel = undefined;
+  }
+
+  // Public interception API.
+  fulfill(status, statusText, headers, base64body) {
+    const httpChannel = this._request.httpChannel;
+    this._request._fulfilled = true;
+    this._interceptedChannel.synthesizeStatus(status, statusText);
+    for (const header of headers) {
+      this._interceptedChannel.synthesizeHeader(header.name, header.value);
+      if (header.name.toLowerCase() === 'set-cookie') {
+        Services.cookies.QueryInterface(Ci.nsICookieService);
+        for (const cookieString of header.value.split('\n'))
+          Services.cookies.setCookieStringFromHttp(httpChannel.URI, cookieString, httpChannel);
+      }
+    }
+    const synthesized = Cc["@mozilla.org/io/string-input-stream;1"].createInstance(Ci.nsIStringInputStream);
+    if (base64body)
+      synthesized.setByteStringData(atob(base64body));
+    this._interceptedChannel.startSynthesizedResponse(synthesized, null, null, '', false);
+    this._interceptedChannel.finishSynthesizedResponse();
+    this._interceptedChannel = undefined;
+  }
+
+  // Called by NetworkRequest: the controller to put in place of the service worker's one.
+  interceptController() {
+    return this;
+  }
+
+  // Called by NetworkObserver. Here a new url takes an internal redirect, like any other answer.
+  isRedirectingToNewUrl() {
+    return false;
+  }
+
+  // Called by NetworkRequest. The request is handled in shouldPrepareForIntercept() instead.
+  onBeforeConnect() {
+  }
+
+  // Called by NetworkObserver. An intercepted channel is not suspended, and fails right when it is canceled.
+  onCanceledWhileSuspended() {
+  }
+
+  // Called by NetworkRequest.
+  onInternalRedirectReady() {
+    // Resumed request is first internally redirected to a new request,
+    // and then the new request is ready to be updated.
+    if (!this._expectingResumedRequest)
+      return;
+    const httpChannel = this._request.httpChannel;
+    const { method, headers, postData } = this._expectingResumedRequest;
+    this._request._overriddenHeadersForRedirect = headers;
+    this._expectingResumedRequest = undefined;
+
+    if (headers)
+      overrideRequestHeaders(httpChannel, headers);
+    else if (this._request._pageNetwork)
+      appendExtraHTTPHeaders(httpChannel, this._request._pageNetwork.combinedExtraHTTPHeaders());
+    if (method)
+      httpChannel.requestMethod = method;
+    if (postData !== undefined)
+      setPostData(httpChannel, postData, headers);
+  }
+
+  // nsINetworkInterceptController
+  shouldPrepareForIntercept(aURI, channel) {
+    const interceptController = this._request._shouldBypassServiceWorker() ? undefined : this._fallThroughInterceptController();
+    if (interceptController && interceptController.shouldPrepareForIntercept(aURI, channel)) {
+      // We assume that interceptController is a service worker if there is one,
+      // and yield interception to it.
+      this._shouldYieldInterceptionToServiceWorker = true;
+      return true;
+    }
+
+    if (channel !== this._request.httpChannel) {
+      // Not our channel? Just in case this happens, don't do anything.
+      return false;
+    }
+
+    const shouldIntercept = this._shouldIntercept();
+    if (!shouldIntercept) {
+      // We are not intercepting - ready to issue onRequest.
+      this._request._sendOnRequest(false);
+      return false;
+    }
+
+    return true;
+  }
+
+  // nsINetworkInterceptController
+  channelIntercepted(intercepted) {
+    // Yield to a service worker if determined so in shouldPrepareForIntercept().
+    const serviceWorker = this._shouldYieldInterceptionToServiceWorker ? this._fallThroughInterceptController() : undefined;
+    // Clear the flag to avoid an infinite loop. After service worker, we should intercept ourselves.
+    this._shouldYieldInterceptionToServiceWorker = false;
+
+    if (serviceWorker) {
+      const interceptedChannel = intercepted.QueryInterface(Ci.nsIInterceptedChannel);
+      // If service worker will not actually intercept the request, we want to be called again.
+      interceptedChannel.interceptAfterServiceWorkerResets();
+      serviceWorker.channelIntercepted(intercepted);
+      return;
+    }
+
+    this._interceptedChannel = intercepted.QueryInterface(Ci.nsIInterceptedChannel);
+
+    const pageNetwork = this._request._pageNetwork;
+    if (!pageNetwork) {
+      // Just in case we disabled instrumentation while intercepting, resume and forget.
+      this.resume();
+      return;
+    }
+
+    // Ok, so now we have intercepted the request, let's issue onRequest.
+    // If interception has been disabled while we were intercepting, resume and forget.
+    const interceptionEnabled = this._shouldIntercept();
+    this._request._sendOnRequest(!!interceptionEnabled);
+    if (interceptionEnabled)
+      pageNetwork._interceptedRequests.set(this._request.requestId, this);
+    else
+      this.resume();
+  }
+
+  _shouldIntercept() {
+    return this._request._shouldIntercept() && this._request._usesLegacyInterception();
+  }
+
+  _fallThroughInterceptController() {
+    try {
+      return this._request._previousCallbacks?.getInterface(Ci.nsINetworkInterceptController);
+    } catch (e) {
+      return undefined;
+    }
+  }
+}
+
 export class NetworkObserver {
   static instance() {
     return NetworkObserver._instance || null;
@@ -665,6 +912,7 @@ export class NetworkObserver {
     this._channelToRequest = new Map();  // http channel -> network request
     this._expectedRedirect = new Map();  // expected redirect channel id (string) -> network request
     this._channelIdsFulfilledByServiceWorker = new Set();  // http channel ids that were fulfilled by service worker
+    this._transparentRedirects = new Map();  // request id -> network request that moves to a new channel
 
     const protocolProxyService = Cc['@mozilla.org/network/protocol-proxy-service;1'].getService();
     this._channelProxyFilter = {
@@ -698,6 +946,9 @@ export class NetworkObserver {
 
     this._eventListeners = [
       helper.addObserver(this._onRequest.bind(this), 'http-on-modify-request'),
+      helper.addObserver(this._onBeforeConnect.bind(this), 'http-on-before-connect'),
+      // Sent by Playwright's patch to nsHttpChannel, upstream Firefox has no such notification.
+      helper.addObserver(this._onCanceledWhileSuspended.bind(this), 'juggler-http-channel-canceled-while-suspended'),
       helper.addObserver(this._onResponse.bind(this, false /* fromCache */), 'http-on-examine-response'),
       helper.addObserver(this._onResponse.bind(this, true /* fromCache */), 'http-on-examine-cached-response'),
       helper.addObserver(this._onResponse.bind(this, true /* fromCache */), 'http-on-examine-merged-response'),
@@ -709,13 +960,33 @@ export class NetworkObserver {
     this._expectedRedirect.set(channelId, previous);
   }
 
+  _expectTransparentRedirect(request) {
+    // Redirect observers are not called for a transparent redirect. The new channel
+    // inherits the properties of the old one, so we leave a mark to recognize it.
+    request.httpChannel.QueryInterface(Ci.nsIWritablePropertyBag2).setPropertyAsAString(TRANSPARENT_REDIRECT_PROPERTY, request.requestId);
+    this._transparentRedirects.set(request.requestId, request);
+  }
+
+  _takeTransparentRedirect(httpChannel) {
+    if (!this._transparentRedirects.size || !(httpChannel instanceof Ci.nsIPropertyBag2))
+      return undefined;
+    if (!httpChannel.hasKey(TRANSPARENT_REDIRECT_PROPERTY))
+      return undefined;
+    const requestId = httpChannel.getPropertyAsAString(TRANSPARENT_REDIRECT_PROPERTY);
+    const request = this._transparentRedirects.get(requestId);
+    // The mark is inherited by later redirects as well, but we expect a single channel.
+    this._transparentRedirects.delete(requestId);
+    return request;
+  }
+
   _onRedirect(oldChannel, newChannel, flags) {
     if (!(oldChannel instanceof Ci.nsIHttpChannel) || !(newChannel instanceof Ci.nsIHttpChannel))
       return;
     const oldHttpChannel = oldChannel.QueryInterface(Ci.nsIHttpChannel);
     const newHttpChannel = newChannel.QueryInterface(Ci.nsIHttpChannel);
     const request = this._channelToRequest.get(oldHttpChannel);
-    if (flags & Ci.nsIChannelEventSink.REDIRECT_INTERNAL) {
+    // A redirect that we have started to resume a navigation with a new url is not reported.
+    if ((flags & Ci.nsIChannelEventSink.REDIRECT_INTERNAL) || request?._interceptor.isRedirectingToNewUrl()) {
       if (request)
         request._onInternalRedirect(newHttpChannel);
     } else if (flags & Ci.nsIChannelEventSink.REDIRECT_STS_UPGRADE) {
@@ -742,6 +1013,9 @@ export class NetworkObserver {
       this._expectedRedirect.delete(channelId);
       new NetworkRequest(this, httpChannel, redirectedFrom);
     } else {
+      const transparentlyRedirected = this._takeTransparentRedirect(httpChannel);
+      if (transparentlyRedirected)
+        transparentlyRedirected._onInternalRedirect(httpChannel);
       const redirectedRequest = this._channelToRequest.get(httpChannel);
       // Cached authentication retries skip promptAuth(), so no redirect was expected.
       if (redirectedRequest?._sentOnResponse)
@@ -751,6 +1025,18 @@ export class NetworkObserver {
       else
         new NetworkRequest(this, httpChannel);
     }
+  }
+
+  _onBeforeConnect(channel, topic) {
+    if (!(channel instanceof Ci.nsIHttpChannel))
+      return;
+    this._channelToRequest.get(channel.QueryInterface(Ci.nsIHttpChannel))?._onBeforeConnect();
+  }
+
+  _onCanceledWhileSuspended(channel, topic) {
+    if (!(channel instanceof Ci.nsIHttpChannel))
+      return;
+    this._channelToRequest.get(channel.QueryInterface(Ci.nsIHttpChannel))?._interceptor.onCanceledWhileSuspended();
   }
 
   _onResponse(fromCache, httpChannel, topic) {
@@ -847,6 +1133,16 @@ function requestHeaders(httpChannel) {
     visitHeader: (name, value) => headers.push({name, value}),
   });
   return headers;
+}
+
+// The request got its cookies before it was intercepted, and the cookie store
+// could have changed since then.
+function refreshCookieHeader(httpChannel) {
+  if (httpChannel.loadFlags & Ci.nsIRequest.LOAD_ANONYMOUS)
+    return;
+  const cookie = Services.cookies.getCookieStringFromHttp(httpChannel.URI, httpChannel);
+  // An empty value removes the header.
+  httpChannel.setRequestHeader('Cookie', cookie, false /* merge */);
 }
 
 function overrideRequestHeaders(httpChannel, headers) {
@@ -1076,6 +1372,12 @@ function responseHead(httpChannel, fromCache, opt_statusCode, opt_statusText) {
         console.error('Failed to read response headers', e);
     }
   }
+  // Cookies of a fulfilled or a cached response come merged into a single header.
+  headers = headers.flatMap(header => {
+    if (header.name.toLowerCase() !== 'set-cookie')
+      return [header];
+    return header.value.split('\n').map(value => ({ name: header.name, value }));
+  });
   return { status, statusText, headers };
 }
 

@@ -274,9 +274,9 @@ export class PageHandler {
     this._pageNetwork.setExtraHTTPHeaders(headers);
   }
 
-  async ['Network.setRequestInterception']({enabled, bypassServiceWorker}) {
+  async ['Network.setRequestInterception']({enabled, bypassServiceWorker, legacy}) {
     if (enabled)
-      this._pageNetwork.enableRequestInterception(bypassServiceWorker);
+      this._pageNetwork.enableRequestInterception(bypassServiceWorker, legacy);
     else
       this._pageNetwork.disableRequestInterception();
   }

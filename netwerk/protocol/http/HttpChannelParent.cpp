@@ -1205,6 +1205,20 @@ HttpChannelParent::OnStartRequest(nsIRequest* aRequest) {
              "HttpChannelParent getting OnStartRequest from a different "
              "HttpBaseChannel instance");*/
 
+  // Playwright: a transparent redirect (nsIHttpChannelInternal's
+  // transparentRedirectTo) moves the load to a new channel without calling
+  // redirect observers, this one included. Follow it, otherwise the status of
+  // the old channel, NS_BINDING_REDIRECTED, goes to the child with every chunk
+  // of data and fails the load there, and Cancel() and Suspend() coming from
+  // the child miss the channel that loads.
+  if (chan != mChannel) {
+    uint32_t redirectFlags = 0;
+    if (NS_SUCCEEDED(chan->GetLastRedirectFlags(&redirectFlags)) &&
+        (redirectFlags & nsIChannelEventSink::REDIRECT_TRANSPARENT)) {
+      mChannel = chan;
+    }
+  }
+
   HttpChannelOnStartRequestArgs args;
 
   // Send down any cookies which are relevant to this URL if we are performing a

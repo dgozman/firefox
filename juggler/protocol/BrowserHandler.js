@@ -190,8 +190,10 @@ export class BrowserHandler {
     browserContext.setProxy({ type, host, port, bypass, username, password });
   }
 
-  ['Browser.setRequestInterception']({browserContextId, enabled}) {
-    this._targetRegistry.browserContextForId(browserContextId).requestInterceptionEnabled = enabled;
+  ['Browser.setRequestInterception']({browserContextId, enabled, legacy}) {
+    const browserContext = this._targetRegistry.browserContextForId(browserContextId);
+    browserContext.requestInterceptionEnabled = enabled;
+    browserContext.legacyRequestInterception = enabled && !!legacy;
   }
 
   ['Browser.setCacheDisabled']({browserContextId, cacheDisabled}) {
